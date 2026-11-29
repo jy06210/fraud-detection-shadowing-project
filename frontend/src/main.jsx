@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
@@ -76,6 +76,270 @@ function sameLabelOptions(list) {
   return list.map((value) => [value, value]);
 }
 
+function isAssessment(body) {
+  return typeof body?.probability === 'number' && typeof body.flagged === 'boolean'
+    && typeof body.summary === 'string' && Array.isArray(body.key_contributing_factors)
+    && typeof body.recommended_action === 'string';
+}
+
+function requestExplanation(transaction) {
+  return fetch(`${API_URL}/explain`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(transaction),
+  });
+}
+
+function Explanation({ result, flagged = result.flagged }) {
+  return (
+    <>
+      <p className="summary">{result.summary}</p>
+      <h3>Key contributing factors</h3>
+      {result.key_contributing_factors.length ? (
+        <ul className="factors">
+          {result.key_contributing_factors.map((factor, index) => (
+            <li key={index}>
+              <strong>{factor.label}</strong>
+              <span>{factor.description}</span>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="muted">No contributing factors were returned.</p>}
+      {flagged && (
+        <div className="action">
+          <h3>Recommended action</h3>
+          <p>{result.recommended_action}</p>
+        </div>
+      )}
+    </>
+  );
+}
+
+function BatchRow({ prediction, hidden }) {
+  const [explanation, setExplanation] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const { row, flagged, probability, transaction } = prediction;
+
+  async function loadExplanation() {
+    if (busy || explanation) return;
+    setBusy(true);
+    setError('');
+    try {
+      const response = await requestExplanation(transaction);
+      const body = await response.json();
+      if (!response.ok || !isAssessment(body)) throw new Error();
+      setExplanation(body);
+    } catch {
+      setError('The explanation could not be loaded.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (prediction.error) {
+    return <li className="batch-row batch-row-error"><strong>CSV row {row}</strong><span>{prediction.error}</span></li>;
+  }
+  return (
+    <li className="batch-row" hidden={hidden}>
+      <details onToggle={(event) => {
+        if (event.currentTarget.open && !error) loadExplanation();
+      }}>
+        <summary>
+          <strong>CSV row {row}</strong>
+          <span className={`status ${flagged ? 'status-flagged' : 'status-clear'}`}>
+            {flagged ? 'Flagged' : 'Not flagged'}
+          </span>
+          <span className="batch-probability" aria-label={`Fraud probability ${formatProbability(probability)}`}>
+            {formatProbability(probability)}
+          </span>
+        </summary>
+        <div className="batch-explanation result">
+          {busy && <p role="status">Loading explanation…</p>}
+          {error && (
+            <>
+              <p role="alert">{error}</p>
+              <button className="example-button" type="button" onClick={loadExplanation}>Retry explanation</button>
+            </>
+          )}
+          {explanation && <Explanation result={explanation} flagged={flagged} />}
+        </div>
+      </details>
+    </li>
+  );
+}
+
+function BatchResults({ rows }) {
+  const [sort, setSort] = useState('file');
+  const [filter, setFilter] = useState('all');
+  const flagged = rows.filter((row) => row.flagged === true).length;
+  const notFlagged = rows.filter((row) => row.flagged === false).length;
+  const scored = flagged + notFlagged;
+  const unscored = rows.length - scored;
+  const cards = [
+    ['Total transactions', rows.length],
+    ['Flagged transactions', flagged],
+    ['Not flagged transactions', notFlagged],
+    ['Flagged transaction rate', scored ? formatProbability(flagged / scored) : '—'],
+  ];
+  const orderedRows = sort === 'file' ? rows : [...rows].sort((a, b) => {
+    if (a.error || b.error) return Number(Boolean(a.error)) - Number(Boolean(b.error));
+    return sort === 'high' ? b.probability - a.probability : a.probability - b.probability;
+  });
+  const matchingCount = filter === 'all' ? scored : filter === 'flagged' ? flagged : notFlagged;
+
+  return (
+    <section className="batch-results" aria-labelledby="batch-results-heading">
+      <h2 id="batch-results-heading">Batch results</h2>
+      <dl className="batch-stats" aria-live="polite">
+        {cards.map(([label, value]) => (
+          <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+        ))}
+      </dl>
+      {unscored > 0 && (
+        <p className="muted">{unscored} {unscored === 1 ? 'row could' : 'rows could'} not be scored. The flagged rate uses scored transactions.</p>
+      )}
+      {scored > 0 && (
+        <>
+          <div className="batch-controls">
+            <label className="field">
+              <span>Sort by</span>
+              <span className="select-wrap">
+                <select value={sort} onChange={(event) => setSort(event.target.value)}>
+                  <option value="file">CSV row order</option>
+                  <option value="high">Fraud probability · highest first</option>
+                  <option value="low">Fraud probability · lowest first</option>
+                </select>
+              </span>
+            </label>
+            <label className="field">
+              <span>Flag status</span>
+              <span className="select-wrap">
+                <select value={filter} onChange={(event) => setFilter(event.target.value)}>
+                  <option value="all">All statuses</option>
+                  <option value="flagged">Flagged</option>
+                  <option value="not-flagged">Not flagged</option>
+                </select>
+              </span>
+            </label>
+          </div>
+          <p className="muted" role="status">
+            {matchingCount
+              ? `Showing ${matchingCount} of ${scored} scored transactions. Expand a row for its explanation.`
+              : 'No scored transactions match this filter.'}
+          </p>
+        </>
+      )}
+      <ul className="batch-list">
+        {orderedRows.map((row) => (
+          <BatchRow key={row.row} prediction={row}
+            hidden={filter !== 'all' && row.flagged !== (filter === 'flagged')} />
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+const csvExample = 'data:text/csv;charset=utf-8,' + encodeURIComponent(
+  `${Object.keys(example).join(',')}\n${Object.values(example).join(',')}\n`,
+);
+
+function BatchUpload({ hidden }) {
+  const fileInput = useRef(null);
+  const [file, setFile] = useState(null);
+  const [dragging, setDragging] = useState(false);
+  const [rows, setRows] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  function selectFile(files) {
+    setRows([]);
+    const selected = files[0];
+    if (files.length !== 1 || !/\.csv$/i.test(selected.name)) {
+      setFile(null);
+      setError('Choose one CSV file.');
+      return;
+    }
+    setFile(selected);
+    setError('');
+  }
+
+  async function upload(event) {
+    event.preventDefault();
+    if (!file || busy) return;
+    setRows([]);
+    setError('');
+    setBusy(true);
+    try {
+      const response = await fetch(`${API_URL}/predict/batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/csv' },
+        body: file,
+      });
+      const body = await response.json().catch(() => null);
+      if (response.status === 404) {
+        setError(`Batch upload is unavailable at ${API_URL}. Restart the fraud detection API from the project folder and try again.`);
+      } else if (!response.ok || !Array.isArray(body)) {
+        setError(typeof body?.detail === 'string' ? body.detail : 'The API could not score the CSV. Try again.');
+      } else {
+        setRows(body);
+      }
+    } catch {
+      setError(`Could not reach the fraud detection API at ${API_URL}.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel" hidden={hidden} aria-labelledby="batch-heading">
+      <div className="panel-heading">
+        <h2 id="batch-heading">Batch upload</h2>
+        <a href={csvExample} download="transactions-example.csv">Download example CSV</a>
+      </div>
+      <form className="batch-form" onSubmit={upload}>
+        <div className="csv-drop-zone"
+          data-dragging={dragging && !busy}
+          onDragOver={(event) => {
+            if (!event.dataTransfer.types.includes('Files')) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = busy ? 'none' : 'copy';
+            if (!busy) setDragging(true);
+          }}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+          }}
+          onDrop={(event) => {
+            event.preventDefault();
+            setDragging(false);
+            if (!busy && event.dataTransfer.files.length) selectFile(event.dataTransfer.files);
+          }}>
+          <button className="csv-file-button" type="button" disabled={busy}
+            aria-describedby="csv-format csv-selection" onClick={() => fileInput.current.click()}>
+            <span>Choose a CSV file</span>
+            <span>or drag and drop it here</span>
+          </button>
+          <input ref={fileInput} type="file" accept=".csv,text/csv" hidden disabled={busy}
+            onChange={(event) => {
+              if (event.currentTarget.files.length) selectFile(event.currentTarget.files);
+              event.currentTarget.value = '';
+            }} />
+        </div>
+        <p className="csv-selection" id="csv-selection" aria-live="polite">
+          {file ? `Selected file: ${file.name}` : ''}
+        </p>
+        <p className="muted" id="csv-format">Use the example headers. Upload up to 1,000 transactions in a UTF-8 CSV of 1 MB or less.</p>
+        <button className="submit-button" type="submit" disabled={busy || !file}>
+          {busy && <span className="spinner" aria-hidden="true" />}
+          {busy ? 'Scoring transactions…' : 'Analyze CSV'}
+        </button>
+      </form>
+      {error && <p className="error" role="alert">{error}</p>}
+      {rows.length > 0 && <BatchResults rows={rows} />}
+    </section>
+  );
+}
+
 function Assessment({ result, busy }) {
   return (
     <section className="panel assessment" aria-labelledby="assessment-heading" aria-busy={busy}>
@@ -99,22 +363,7 @@ function Assessment({ result, busy }) {
             <strong>{formatProbability(result.probability)}</strong>
             <span>Predicted fraud probability</span>
           </div>
-          <p className="summary">{result.summary}</p>
-          <h3>Key contributing factors</h3>
-          {result.key_contributing_factors.length ? (
-            <ul className="factors">
-              {result.key_contributing_factors.map((factor, index) => (
-                <li key={index}>
-                  <strong>{factor.label}</strong>
-                  <span>{factor.description}</span>
-                </li>
-              ))}
-            </ul>
-          ) : <p className="muted">No contributing factors were returned.</p>}
-          <div className="action">
-            <h3>Recommended action</h3>
-            <p>{result.recommended_action}</p>
-          </div>
+          <Explanation result={result} />
         </div>
       ) : (
         <div className="empty-state">
@@ -128,6 +377,7 @@ function Assessment({ result, busy }) {
 }
 
 function App() {
+  const [batchMode, setBatchMode] = useState(false);
   const [transaction, setTransaction] = useState(emptyTransaction);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
@@ -159,21 +409,13 @@ function App() {
       distance_km: Number(transaction.distance_km),
     };
     try {
-      const response = await fetch(`${API_URL}/explain`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+      const response = await requestExplanation(payload);
       const body = await response.json().catch(() => null);
       if (!response.ok) {
         setError(response.status === 422
           ? validationMessage(body)
           : `The API could not complete the assessment (HTTP ${response.status}). Check the backend terminal and try again.`);
-      } else if (
-        typeof body?.probability === 'number' && typeof body.flagged === 'boolean'
-        && typeof body.summary === 'string' && Array.isArray(body.key_contributing_factors)
-        && typeof body.recommended_action === 'string'
-      ) {
+      } else if (isAssessment(body)) {
         setResult(body);
       } else {
         setError('The API returned an unexpected response. Check that the fraud detection backend is running.');
@@ -195,10 +437,15 @@ function App() {
       </header>
       <main className="workspace">
         <header className="page-heading">
-          <h1>Analyze a transaction</h1>
-          <p>Score a card transaction and see which factors influenced the model’s prediction.</p>
+          <h1>{batchMode ? 'Analyze transactions' : 'Analyze a transaction'}</h1>
+          <p>{batchMode ? 'Upload a CSV to score multiple card transactions at once.' : 'Score a card transaction and see which factors influenced the model’s prediction.'}</p>
         </header>
-        <div className="workspace-grid">
+        <div className="review-mode" role="group" aria-label="Review mode">
+          <button className="example-button" type="button" aria-pressed={!batchMode} onClick={() => setBatchMode(false)}>Single transaction</button>
+          <button className="example-button" type="button" aria-pressed={batchMode} onClick={() => setBatchMode(true)}>Batch CSV</button>
+        </div>
+        <BatchUpload hidden={!batchMode} />
+        <div className="workspace-grid" hidden={batchMode}>
           <section className="panel" aria-labelledby="transaction-heading">
             <div className="panel-heading">
               <h2 id="transaction-heading">Transaction details</h2>

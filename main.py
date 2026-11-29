@@ -1,11 +1,13 @@
 """Local HTTP API for the saved credit card fraud pipeline."""
 
+import csv
 from contextlib import asynccontextmanager
+from io import StringIO
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from fraud_explanations import render_assessment
 from fraud_prediction import FLAG_THRESHOLD, FraudPredictor
@@ -29,6 +31,16 @@ class Transaction(BaseModel):
 class Prediction(BaseModel):
     probability: Annotated[float, Field(ge=0, le=1)]
     flagged: bool
+
+
+class BatchPrediction(Prediction):
+    row: int
+    transaction: Transaction
+
+
+class BatchRowError(BaseModel):
+    row: int
+    error: str
 
 
 class ContributingFactor(BaseModel):
@@ -76,6 +88,71 @@ def validated_inputs(transaction: Transaction, predictor: FraudPredictor) -> dic
 def predict(transaction: Transaction, predictor: Annotated[FraudPredictor, Depends(get_predictor)]):
     probability = predictor.predict(validated_inputs(transaction, predictor))
     return {"probability": probability, "flagged": probability >= FLAG_THRESHOLD}
+
+
+async def read_csv(request: Request) -> str:
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(content) + len(chunk) > 1024 * 1024:
+            raise HTTPException(status_code=413, detail="The CSV file must be 1 MB or smaller.")
+        content.extend(chunk)
+    try:
+        return content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=422, detail="Save the CSV as UTF-8 and try again.") from None
+
+
+@app.post("/predict/batch", response_model=list[BatchPrediction | BatchRowError])
+def predict_batch(
+    content: Annotated[str, Depends(read_csv)],
+    predictor: Annotated[FraudPredictor, Depends(get_predictor)],
+):
+    reader = csv.reader(StringIO(content, newline=""), strict=True)
+    rows = {}
+    transactions = {}
+    try:
+        headers = [field.strip() for field in next(reader, [])]
+        required = list(Transaction.model_fields)
+        if len(headers) != len(required) or set(headers) != set(required):
+            raise HTTPException(
+                status_code=422, detail=f"The CSV header must contain exactly: {', '.join(required)}."
+            )
+        while True:
+            row = reader.line_num + 1
+            cells = next(reader, None)
+            if cells is None:
+                break
+            if not cells or (len(cells) == 1 and not cells[0].strip()):
+                continue
+            if len(rows) >= 1000:
+                raise HTTPException(status_code=422, detail="Upload at most 1,000 transactions per CSV.")
+            try:
+                if len(cells) != len(headers):
+                    raise ValueError("Expected six columns.")
+                values = dict(zip(headers, (cell.strip() for cell in cells)))
+                for field, convert in (("amt", float), ("hour", int), ("distance_km", float)):
+                    try:
+                        values[field] = convert(values[field])
+                    except ValueError:
+                        raise ValueError(f"{field} must be {'a whole number' if field == 'hour' else 'a number'}.") from None
+                transactions[row] = validated_inputs(Transaction.model_validate(values), predictor)
+                rows[row] = {"row": row, "transaction": transactions[row]}
+            except ValidationError as exc:
+                error = "; ".join(f"{item['loc'][0]}: {item['msg']}" for item in exc.errors())
+                rows[row] = {"row": row, "error": error}
+            except (HTTPException, ValueError) as exc:
+                error = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                rows[row] = {"row": row, "error": error}
+    except csv.Error:
+        raise HTTPException(status_code=422, detail=f"Malformed CSV near line {reader.line_num}.") from None
+
+    if not rows:
+        raise HTTPException(status_code=422, detail="The CSV has no transaction rows.")
+    if transactions:
+        probabilities = predictor.predict_batch(list(transactions.values()))
+        for row, probability in zip(transactions, probabilities, strict=True):
+            rows[row].update(probability=probability, flagged=probability >= FLAG_THRESHOLD)
+    return list(rows.values())
 
 
 @app.post("/explain", response_model=Assessment)

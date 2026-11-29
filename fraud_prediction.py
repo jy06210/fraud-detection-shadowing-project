@@ -31,9 +31,12 @@ class FraudPredictor:
         self._inference_lock = Lock()
 
     def predict(self, transaction):
-        inputs = pd.DataFrame([transaction], columns=self.features)
+        return self.predict_batch([transaction])[0]
+
+    def predict_batch(self, transactions):
+        inputs = pd.DataFrame(transactions, columns=self.features)
         with self._inference_lock:
-            return float(self.pipeline.predict_proba(inputs)[0, 1])
+            return self.pipeline.predict_proba(inputs)[:, 1].tolist()
 
     def explain(self, transaction):
         inputs = pd.DataFrame([transaction], columns=self.features)

@@ -48,3 +48,16 @@ The age band is used for scoring and internal SHAP calculations. The API exclude
 3. Open [Transaction Review](http://127.0.0.1:5173) or use the local URL printed by Vite. Enter all six fields or choose **Load example**, then select **Analyze Transaction**. The example should return **Flagged** with a displayed probability of **99.96%**.
 
 The frontend sends the six fields to `POST /explain` at `http://127.0.0.1:8000`. If the backend is running on a different local port, set `VITE_API_URL` in `frontend/.env.local` and restart Vite.
+
+## Batch review
+
+Select **Batch CSV**, drop a file onto the upload area or choose one with the file picker, and select **Analyze CSV**. Each result shows its CSV row number, fraud classification, and fraud probability. Expand a result to load its natural-language explanation. Rows with invalid values show an error alongside the scored rows.
+
+Download the example CSV from the batch screen or use these headers in any order. Save the file as UTF-8 with up to 1,000 transactions and at most 1 MB.
+
+```csv
+amt,category,hour,day_of_week,age_band,distance_km
+296.83,grocery_pos,0,Saturday,50-59,49.029918902854206
+```
+
+API clients can send the raw CSV to `POST /predict/batch` with `Content-Type: text/csv`. The response lists predictions and row errors in file order. A successful row includes the normalized transaction fields for a subsequent `POST /explain`.
