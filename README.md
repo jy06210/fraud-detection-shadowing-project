@@ -61,3 +61,13 @@ amt,category,hour,day_of_week,age_band,distance_km
 ```
 
 API clients can send the raw CSV to `POST /predict/batch` with `Content-Type: text/csv`. The response lists predictions and row errors in file order. A successful row includes the normalized transaction fields for a subsequent `POST /explain`.
+
+## Local fraud activity
+
+Flagged transactions show a suspected pattern based on the strongest reportable factor that increased the model's score. Expand a CSV result for the reason and full explanation. Similar patterns can arise across different kinds of confirmed fraud.
+
+Add an optional `transaction_date` column in `YYYY-MM-DD` format to include transactions in **Fraud activity** monthly trends. Blank dates still contribute to overall counts and flagged value. Flagged value is the sum of flagged purchase amounts in USD. Use investigation outcomes to establish confirmed losses.
+
+Successful CSV batches automatically save aggregate summaries in `report-history/`. Set `FRAUD_REPORT_DIR` before starting the API to use a different directory. Equivalent uploads with the same scored rows and dates count once. When combining distinct uploads, keep their underlying transactions distinct to avoid double counting.
+
+`GET /reports/fraud-activity` returns the saved breakdown and monthly trends. `POST /predict/batch` returns history status in `X-Report-History` (`saved`, `skipped`, or `failed`). A failed save leaves predictions available.

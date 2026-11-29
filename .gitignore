@@ -6,6 +6,7 @@ models/
 
 # Dataset
 data/
+report-history/
 
 # Python cache
 __pycache__/
