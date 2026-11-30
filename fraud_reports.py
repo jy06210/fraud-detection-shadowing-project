@@ -3,7 +3,7 @@
 import hashlib
 import json
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -60,19 +60,19 @@ def summarize_batch(predictions):
     batch_id = hashlib.sha256(json.dumps(canonical).encode()).hexdigest()
     counts, values = Counter(), Counter()
     for row in predictions:
+        transaction = row["transaction"]
+        pattern = row["suspected_pattern"] if row["flagged"] else None
+        key = (row["transaction_date"], transaction["category"], transaction["hour"], pattern)
+        counts[key] += 1
         if row["flagged"]:
-            date = row["transaction_date"]
-            key = (date[:7] if date else None, row["suspected_pattern"])
-            counts[key] += 1
-            values[key] += amount_in_cents(row["transaction"]["amt"])
+            values[key] += amount_in_cents(transaction["amt"])
     return {
-        "version": 1,
+        "version": 2,
         "batch_id": batch_id,
-        "undated_count": sum(row["transaction_date"] is None for row in predictions),
-        "months": sorted({row["transaction_date"][:7] for row in predictions if row["transaction_date"]}),
-        "groups": [
-            {"month": month, "pattern": pattern, "count": count, "amount_cents": values[month, pattern]}
-            for (month, pattern), count in counts.items()
+        "segments": [
+            {"date": date, "merchant": merchant, "hour": hour, "pattern": pattern,
+             "count": count, "amount_cents": values[date, merchant, hour, pattern]}
+            for (date, merchant, hour, pattern), count in counts.items()
         ],
     }
 
@@ -91,7 +91,9 @@ class FileReportRepository:
         self.directory.mkdir(parents=True, exist_ok=True)
         destination = self.directory / f"{batch['batch_id']}.json"
         if destination.exists():
-            return
+            with destination.open(encoding="utf-8") as file:
+                if json.load(file).get("version") == batch["version"]:
+                    return
         temporary_path = None
         try:
             with NamedTemporaryFile(
@@ -108,43 +110,108 @@ class FileReportRepository:
         for path in self.directory.glob("*.json"):
             with path.open(encoding="utf-8") as file:
                 batch = json.load(file)
-            if batch.get("version") != 1:
+            if batch.get("version") not in (1, 2):
                 raise ValueError(f"Unsupported history format in {path.name}")
             yield batch
 
 
-def fraud_activity(batches):
-    counts, amounts = Counter(), Counter()
-    monthly_counts, monthly_amounts = Counter(), Counter()
-    months = set()
-    batch_count = undated_count = undated_flagged_count = 0
+def metrics():
+    return {"total": 0, "count": 0, "amount_cents": 0}
+
+
+def add_metrics(target, total, count, amount):
+    target["total"] += total
+    target["count"] += count
+    target["amount_cents"] += amount
+
+
+def channel_for(merchant):
+    if merchant.endswith("_net"):
+        return "Online"
+    if merchant.endswith("_pos"):
+        return "In-store"
+    return "Unspecified"
+
+
+def fraud_activity(batches, start_date=None, end_date=None, merchant_category=None):
+    patterns, monthly, monthly_patterns = (defaultdict(metrics) for _ in range(3))
+    merchants, channels, hours = (defaultdict(metrics) for _ in range(3))
+    available_merchants, legacy_months = set(), set()
+    summary, undated = metrics(), metrics()
+    batch_count = legacy_count = 0
+    incomplete_total = False
+    filtered = bool(start_date or end_date or merchant_category)
+
     for batch in batches:
-        batch_count += 1
-        undated_count += batch["undated_count"]
-        months.update(batch["months"])
-        for group in batch["groups"]:
-            pattern, month = group["pattern"], group["month"]
-            counts[pattern] += group["count"]
-            amounts[pattern] += group["amount_cents"]
-            if month is None:
-                undated_flagged_count += group["count"]
-            else:
-                monthly_counts[month, pattern] += group["count"]
-                monthly_amounts[month, pattern] += group["amount_cents"]
+        if batch["version"] == 1:
+            legacy_count += 1
+            if filtered:
+                continue
+            batch_count += 1
+            undated["total"] += batch["undated_count"]
+            summary["total"] += batch["undated_count"]
+            incomplete_total |= bool(batch["months"])
+            legacy_months.update(batch["months"])
+            for month in batch["months"]:
+                monthly[month]
+            for group in batch["groups"]:
+                pattern, month = group["pattern"], group["month"]
+                count, amount = group["count"], group["amount_cents"]
+                add_metrics(summary, 0, count, amount)
+                add_metrics(patterns[pattern], 0, count, amount)
+                if month:
+                    add_metrics(monthly[month], 0, count, amount)
+                    add_metrics(monthly_patterns[month, pattern], 0, count, amount)
+                else:
+                    add_metrics(undated, 0, count, amount)
+            continue
+
+        matched = False
+        for segment in batch["segments"]:
+            date, merchant = segment["date"], segment["merchant"]
+            available_merchants.add(merchant)
+            if merchant_category and merchant != merchant_category:
+                continue
+            if (start_date or end_date) and (
+                not date or (start_date and date < start_date) or (end_date and date > end_date)
+            ):
+                continue
+            matched = True
+            pattern, total = segment["pattern"], segment["count"]
+            count, amount = total if pattern else 0, segment["amount_cents"]
+            period = monthly[date[:7]] if date else undated
+            for target in (summary, period, merchants[merchant], channels[channel_for(merchant)], hours[segment["hour"]]):
+                add_metrics(target, total, count, amount)
+            if pattern:
+                add_metrics(patterns[pattern], 0, count, amount)
+                if date:
+                    add_metrics(monthly_patterns[date[:7], pattern], 0, count, amount)
+        batch_count += matched
+
     return {
         "batch_count": batch_count,
-        "flagged_count": sum(counts.values()),
-        "flagged_amount_cents": sum(amounts.values()),
-        "undated_count": undated_count,
-        "undated_flagged_count": undated_flagged_count,
+        "legacy_batch_count": legacy_count,
+        "total_transactions": None if incomplete_total else summary["total"],
+        "flagged_count": summary["count"],
+        "flagged_amount_cents": summary["amount_cents"],
+        "undated_count": undated["total"],
+        "undated_flagged_count": undated["count"],
+        "available_merchants": sorted(available_merchants),
+        "merchants": [{"merchant": key, **merchants[key]} for key in sorted(merchants)],
+        "channels": [{"channel": key, **channels[key]} for key in ("Online", "In-store", "Unspecified")
+                     if key != "Unspecified" or key in channels],
+        "hours": [{"hour": key, **hours[key]} for key in range(24)],
         "patterns": [
-            {"pattern": pattern, "count": counts[pattern], "amount_cents": amounts[pattern]}
-            for pattern in sorted(counts, key=lambda pattern: (-counts[pattern], pattern))
+            {"pattern": pattern, **patterns[pattern]}
+            for pattern in sorted(patterns, key=lambda pattern: (-patterns[pattern]["count"], pattern))
+        ],
+        "monthly_totals": [
+            {"month": month, **monthly[month], "total": None if month in legacy_months else monthly[month]["total"]}
+            for month in sorted(monthly)
         ],
         "monthly": [
-            {"month": month, "pattern": pattern, "count": monthly_counts[month, pattern],
-             "amount_cents": monthly_amounts[month, pattern]}
-            for month in sorted(months)
-            for pattern in sorted(counts) or ["All patterns"]
+            {"month": month, "pattern": pattern, **monthly_patterns[month, pattern]}
+            for month in sorted(monthly)
+            for pattern in sorted(patterns) or ["All patterns"]
         ],
     }

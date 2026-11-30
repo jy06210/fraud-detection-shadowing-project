@@ -190,7 +190,7 @@ def predict_batch(
         try:
             reports.save_batch(summarize_batch([rows[row] for row in transactions]))
             response.headers["X-Report-History"] = "saved"
-        except OSError:
+        except (OSError, ValueError):
             logger.exception("Could not save fraud report history")
             response.headers["X-Report-History"] = "failed"
     return list(rows.values())
@@ -206,9 +206,21 @@ def explain(transaction: Transaction, predictor: Annotated[FraudPredictor, Depen
 
 
 @app.get("/reports/fraud-activity")
-def get_fraud_activity(reports: Annotated[ReportRepository, Depends(get_reports)]):
+def get_fraud_activity(
+    reports: Annotated[ReportRepository, Depends(get_reports)],
+    start_date: date | None = None,
+    end_date: date | None = None,
+    merchant_category: str | None = None,
+):
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(status_code=422, detail="Start date must be on or before end date.")
     try:
-        return fraud_activity(reports.list_batches())
+        return fraud_activity(
+            reports.list_batches(),
+            start_date.isoformat() if start_date else None,
+            end_date.isoformat() if end_date else None,
+            merchant_category,
+        )
     except (OSError, ValueError, KeyError, TypeError):
         logger.exception("Could not read fraud report history")
         raise HTTPException(status_code=503, detail="Local fraud report history could not be read.") from None

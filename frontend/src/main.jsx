@@ -257,12 +257,21 @@ const csvExample = 'data:text/csv;charset=utf-8,' + encodeURIComponent(
 
 function BatchUpload({ hidden }) {
   const fileInput = useRef(null);
+  const fileButton = useRef(null);
   const [file, setFile] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [rows, setRows] = useState([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [historyFailed, setHistoryFailed] = useState(false);
+
+  function removeFile() {
+    setFile(null);
+    setRows([]);
+    setError('');
+    setHistoryFailed(false);
+    fileButton.current.focus();
+  }
 
   function selectFile(files) {
     setRows([]);
@@ -307,7 +316,7 @@ function BatchUpload({ hidden }) {
   }
 
   return (
-    <section className="panel" hidden={hidden} aria-labelledby="batch-heading">
+    <section className="panel batch-panel" hidden={hidden} aria-labelledby="batch-heading">
       <div className="panel-heading">
         <h2 id="batch-heading">Batch upload</h2>
         <a href={csvExample} download="transactions-example.csv">Download example CSV</a>
@@ -315,6 +324,7 @@ function BatchUpload({ hidden }) {
       <form className="batch-form" onSubmit={upload}>
         <div className="csv-drop-zone"
           data-dragging={dragging && !busy}
+          data-selected={Boolean(file)}
           onDragOver={(event) => {
             if (!event.dataTransfer.types.includes('Files')) return;
             event.preventDefault();
@@ -329,25 +339,38 @@ function BatchUpload({ hidden }) {
             setDragging(false);
             if (!busy && event.dataTransfer.files.length) selectFile(event.dataTransfer.files);
           }}>
-          <button className="csv-file-button" type="button" disabled={busy}
-            aria-describedby="csv-format csv-selection" onClick={() => fileInput.current.click()}>
-            <span>Choose a CSV file</span>
-            <span>or drag and drop it here</span>
-          </button>
+          <div className="csv-selection" id="csv-selection" role="status">
+            {file && (
+              <>
+                <span className="csv-check" aria-hidden="true">✓</span>
+                <div>
+                  <span>CSV selected</span>
+                  <strong>{file.name}</strong>
+                </div>
+              </>
+            )}
+          </div>
+          <div className="csv-file-actions">
+            <button ref={fileButton} className="csv-file-button" type="button" disabled={busy}
+              aria-describedby={file ? 'csv-selection' : 'csv-format'} onClick={() => fileInput.current.click()}>
+              <span>{file ? 'Replace file' : 'Choose a CSV file'}</span>
+              {!file && <span>or drag and drop it here</span>}
+            </button>
+            {file && <button className="csv-remove" type="button" disabled={busy} onClick={removeFile}>Remove file</button>}
+          </div>
           <input ref={fileInput} type="file" accept=".csv,text/csv" hidden disabled={busy}
             onChange={(event) => {
               if (event.currentTarget.files.length) selectFile(event.currentTarget.files);
               event.currentTarget.value = '';
             }} />
         </div>
-        <p className="csv-selection" id="csv-selection" aria-live="polite">
-          {file ? `Selected file: ${file.name}` : ''}
-        </p>
-        <p className="muted" id="csv-format">Use the example headers. Add a transaction_date column (YYYY-MM-DD) to include transactions in monthly trends. Upload up to 1,000 transactions in a UTF-8 CSV of 1 MB or less.</p>
-        <button className="submit-button" type="submit" disabled={busy || !file}>
-          {busy && <span className="spinner" aria-hidden="true" />}
-          {busy ? 'Scoring transactions…' : 'Analyze CSV'}
-        </button>
+        <div className="batch-form-footer">
+          <p className="muted" id="csv-format">Use the example headers. Add a transaction_date column (YYYY-MM-DD) to include transactions in monthly trends. Upload up to 1,000 transactions in a UTF-8 CSV of 1 MB or less.</p>
+          <button className="submit-button" type="submit" disabled={busy || !file}>
+            {busy && <span className="spinner" aria-hidden="true" />}
+            {busy ? 'Scoring transactions…' : 'Analyze CSV'}
+          </button>
+        </div>
       </form>
       {error && <p className="error" role="alert">{error}</p>}
       {historyFailed && <p className="error" role="alert">Predictions are available below. Local history could not be saved, so this batch is excluded from Fraud activity. Analyze the CSV again to retry.</p>}
@@ -357,26 +380,34 @@ function BatchUpload({ hidden }) {
 }
 
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const percent = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 });
+const patternLabels = {
+  Amount: 'Amount-related risk',
+  'Merchant category': 'Merchant-related risk',
+  Timing: 'Timing-related risk',
+  Distance: 'Geographic risk',
+};
+const patternLabel = (pattern) => patternLabels[pattern] || pattern;
+const merchantLabel = (merchant) => Object.hasOwn(categories, merchant) ? categories[merchant] : merchant.replaceAll('_', ' ');
+const exposure = (cents) => usd.format(cents / 100);
+const rate = (count, total) => total ? percent.format(count / total) : '—';
+const hourLabel = (hour) => `${String(hour).padStart(2, '0')}:00`;
 
-function ActivityTable({ rows, monthly = false }) {
+function ActivityTable({ rows, label, columns, rowKey, highlight = false }) {
   return (
     <div className="activity-table">
-      <table aria-label={monthly ? 'Monthly trends by pattern' : 'Suspected pattern breakdown'}>
+      <table aria-label={label}>
         <thead>
           <tr>
-            {monthly && <th scope="col">Month</th>}
-            <th scope="col">Suspected pattern</th>
-            <th scope="col">Flagged</th>
-            <th scope="col">Flagged transaction value</th>
+            {columns.map(([heading]) => <th key={heading} scope="col">{heading}</th>)}
           </tr>
         </thead>
         <tbody>
-          {rows.map(({ month, pattern, count, amount_cents }) => (
-            <tr key={`${month ?? ''}-${pattern}`}>
-              {monthly && <td>{month}</td>}
-              <th scope="row">{pattern}</th>
-              <td>{count.toLocaleString()}</td>
-              <td>{usd.format(amount_cents / 100)}</td>
+          {rows.map((row, index) => (
+            <tr key={rowKey(row)} className={highlight && index === 0 ? 'leading-pattern' : undefined}>
+              {columns.map(([heading, render], column) => column === 0
+                ? <th key={heading} scope="row">{highlight && <i className="pattern-dot" aria-hidden="true" />}{render(row)}</th>
+                : <td key={heading}>{render(row)}</td>)}
             </tr>
           ))}
         </tbody>
@@ -385,14 +416,102 @@ function ActivityTable({ rows, monthly = false }) {
   );
 }
 
+const flaggedColumn = ['Flagged', (row) => row.count.toLocaleString()];
+const exposureColumn = ['Potential exposure', (row) => exposure(row.amount_cents)];
+const groupColumns = [
+  ['Transactions', (row) => row.total?.toLocaleString() ?? '—'],
+  flaggedColumn,
+  ['Flagged rate', (row) => rate(row.count, row.total)],
+  exposureColumn,
+];
+
+function PatternChart({ patterns }) {
+  if (!patterns.length) return <p className="muted">No flagged transactions to display.</p>;
+  return (
+    <ul className="pattern-chart" aria-label="Flagged transactions by pattern">
+      {patterns.map(({ pattern, count }, index) => (
+        <li key={pattern}>
+          <div className="pattern-column">
+            <div className={index === 0 ? 'pattern-bar strongest' : 'pattern-bar'}
+              style={{ height: `${100 * count / patterns[0].count}%` }}>
+              <span>{count.toLocaleString()}</span>
+            </div>
+          </div>
+          <span className="pattern-label">{patternLabel(pattern)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function HourChart({ hours }) {
+  if (!hours.some(({ total }) => total > 0)) return <p className="muted">No hourly data for this selection.</p>;
+  return (
+    <div className="hour-chart">
+      <ul aria-label="Flagged rate by transaction hour">
+        {hours.map(({ hour, count, total }) => {
+          const label = `${hourLabel(hour)} · ${total ? `${rate(count, total)} flagged (${count} of ${total})` : 'No transactions'}`;
+          return (
+            <li key={hour} title={label} tabIndex={0} aria-label={label}>
+              <div className="hour-track" aria-hidden="true">
+                {total > 0 && <span style={{ height: `${100 * count / total}%` }} />}
+              </div>
+              <span aria-hidden="true">{String(hour).padStart(2, '0')}</span>
+              <span className="hour-tooltip" aria-hidden="true">{label}</span>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function ActivityInsights({ report }) {
+  const present = (row) => row.count > 0;
+  const highest = (rows, value) => rows.filter(present).reduce(
+    (best, row) => !best || value(row) > value(best) ? row : best, null,
+  );
+  const common = report.patterns[0];
+  const patternExposure = highest(report.patterns, (row) => row.amount_cents);
+  const merchantExposure = highest(report.merchants, (row) => row.amount_cents);
+  const merchantRate = highest(report.merchants, (row) => row.count / row.total);
+  const hourRate = highest(report.hours, (row) => row.count / row.total);
+  const monthIndex = (month) => Number(month.slice(0, 4)) * 12 + Number(month.slice(5));
+  const changes = report.monthly_totals.flatMap((current, index, months) => {
+    const prior = months[index - 1];
+    if (!prior || prior.total < 30 || current.total < 30 || monthIndex(current.month) - monthIndex(prior.month) !== 1) return [];
+    const difference = current.count / current.total - prior.count / prior.total;
+    return Math.abs(difference) >= 0.05 - Number.EPSILON ? [{ current, prior, difference }] : [];
+  });
+  const largest = changes.sort((a, b) => Math.abs(b.difference) - Math.abs(a.difference))[0];
+  const insights = [
+    common && `${patternLabel(common.pattern)} was the most common pattern (${common.count.toLocaleString()} flagged, ${rate(common.count, report.flagged_count)} of all flags).`,
+    merchantRate && `${merchantLabel(merchantRate.merchant)} had the highest merchant flagged rate (${rate(merchantRate.count, merchantRate.total)}, ${merchantRate.count} of ${merchantRate.total}).`,
+    patternExposure && `${patternLabel(patternExposure.pattern)} had the greatest exposure among patterns (${exposure(patternExposure.amount_cents)}).`,
+    merchantExposure && `${merchantLabel(merchantExposure.merchant)} had the greatest exposure among merchant categories (${exposure(merchantExposure.amount_cents)}).`,
+    hourRate && `${hourLabel(hourRate.hour)} had the highest hourly flagged rate (${rate(hourRate.count, hourRate.total)}, ${hourRate.count} of ${hourRate.total}).`,
+    largest && `From ${largest.prior.month} to ${largest.current.month}, the flagged rate ${largest.difference > 0 ? 'rose' : 'fell'} by ${(Math.abs(largest.difference) * 100).toFixed(1)} percentage points.`,
+  ].filter(Boolean);
+  return insights.length ? <ul className="activity-insights">{insights.map((insight) => <li key={insight}>{insight}</li>)}</ul>
+    : <p className="muted">Key insights appear when the selection contains flagged transactions.</p>;
+}
+
+const emptyFilters = { start_date: '', end_date: '', merchant_category: '' };
+
 function FraudActivity() {
   const [report, setReport] = useState(null);
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
+  const [filters, setFilters] = useState(emptyFilters);
+  const [loading, setLoading] = useState(true);
+  const invalidRange = Boolean(filters.start_date && filters.end_date && filters.start_date > filters.end_date);
+  const filtered = Object.values(filters).some(Boolean);
 
   useEffect(() => {
+    if (invalidRange) return;
     const request = new AbortController();
-    fetch(`${API_URL}/reports/fraud-activity`, { signal: request.signal })
+    const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
+    fetch(`${API_URL}/reports/fraud-activity?${query}`, { signal: request.signal })
       .then(async (response) => {
         if (response.status === 404) {
           throw new Error('This API version does not include Fraud activity. Restart the local API from the project folder, then retry.');
@@ -402,6 +521,9 @@ function FraudActivity() {
           throw new Error(typeof body?.detail === 'string' ? body.detail : '');
         }
         const body = await response.json();
+        if (!Array.isArray(body.hours)) {
+          throw new Error('Restart the local API to load the latest dashboard metrics.');
+        }
         if (!request.signal.aborted) setReport(body);
       })
       .catch((failure) => {
@@ -410,43 +532,132 @@ function FraudActivity() {
             ? `Could not reach the fraud detection API at ${API_URL}.`
             : failure.message || 'Could not load local fraud activity.');
         }
+      })
+      .finally(() => {
+        if (!request.signal.aborted) setLoading(false);
       });
     return () => request.abort();
-  }, [reload]);
+  }, [filters, invalidRange, reload]);
+
+  function updateFilters(next) {
+    setError('');
+    setLoading(true);
+    setFilters(next);
+  }
 
   return (
-    <section className="panel fraud-activity" aria-labelledby="fraud-activity-heading">
-      <h2 id="fraud-activity-heading">Saved batch history</h2>
-      {error ? (
-        <div>
+    <section className="fraud-activity" aria-label="Saved batch history">
+      <div className="panel activity-filters" role="group" aria-label="Filter fraud activity">
+        <label className="field">Start date<input type="date" value={filters.start_date}
+          max={filters.end_date || undefined} onChange={(event) => updateFilters({ ...filters, start_date: event.target.value })} /></label>
+        <label className="field">End date<input type="date" value={filters.end_date}
+          min={filters.start_date || undefined} onChange={(event) => updateFilters({ ...filters, end_date: event.target.value })} /></label>
+        <label className="field">Merchant category<span className="select-wrap">
+          <select value={filters.merchant_category}
+            onChange={(event) => updateFilters({ ...filters, merchant_category: event.target.value })}>
+            <option value="">All categories</option>
+            {report?.available_merchants.map((merchant) => <option key={merchant} value={merchant}>{merchantLabel(merchant)}</option>)}
+          </select>
+        </span></label>
+        {filtered && <button type="button" className="example-button" onClick={() => updateFilters(emptyFilters)}>Clear filters</button>}
+      </div>
+      {invalidRange ? <p className="error" role="alert">Start date must be on or before end date.</p> : error ? (
+        <div className="panel activity-state">
           <p className="error" role="alert">{error}</p>
           <button className="example-button" type="button" onClick={() => {
             setError('');
+            setLoading(true);
             setReload((value) => value + 1);
           }}>Retry</button>
         </div>
-      ) : !report ? <p role="status">Loading fraud activity…</p> : report.batch_count === 0 ? (
-        <p className="muted">Analyze a CSV to start building local report history.</p>
-      ) : (
-        <>
-          <dl className="batch-stats activity-stats">
-            <div><dt>Flagged transactions</dt><dd>{report.flagged_count.toLocaleString()}</dd></div>
-            <div><dt>Flagged transaction value</dt><dd>{usd.format(report.flagged_amount_cents / 100)}</dd></div>
-            <div><dt>Saved batches</dt><dd>{report.batch_count.toLocaleString()}</dd></div>
-          </dl>
-          <p className="muted">Flagged value is the sum of flagged purchase amounts in USD. Confirmed losses require investigation outcomes.</p>
-          <h3>Most common suspected patterns</h3>
-          {report.patterns.length ? <ActivityTable rows={report.patterns} /> : (
-            <p className="muted">Saved batches contain no flagged transactions.</p>
-          )}
-          <h3>Monthly trends</h3>
-          {report.monthly.length ? <ActivityTable rows={report.monthly} monthly /> : (
-            <p className="muted">Monthly trends appear when saved transactions have transaction dates.</p>
-          )}
-          {report.undated_count > 0 && (
-            <p className="muted">Undated transactions: {report.undated_count.toLocaleString()} ({report.undated_flagged_count.toLocaleString()} flagged). Monthly trends use dated transactions.</p>
-          )}
-        </>
+      ) : loading || !report ? <p className="panel" role="status">Loading fraud activity…</p> : (
+        <div className="activity-grid">
+          <div className="activity-exposure">
+            <section className="panel activity-hero">
+              <h2>Potential financial exposure</h2>
+              <strong>{exposure(report.flagged_amount_cents)}</strong>
+              <p>Sum of flagged purchases in USD</p>
+            </section>
+            <p className="muted exposure-note">Confirmed losses require investigation outcomes.</p>
+          </div>
+          <section className="panel activity-stat">
+            <h2>Total transactions</h2>
+            <strong>{report.total_transactions?.toLocaleString() ?? '—'}</strong>
+          </section>
+          <section className="panel activity-stat">
+            <h2>Flagged transactions</h2>
+            <strong>{report.flagged_count.toLocaleString()}</strong>
+          </section>
+          <section className="panel activity-stat">
+            <h2>Flagged transaction rate</h2>
+            <strong>{rate(report.flagged_count, report.total_transactions)}</strong>
+          </section>
+          <div className="activity-coverage">
+            <p className="muted">{report.batch_count.toLocaleString()} {report.batch_count === 1 ? 'saved batch' : 'saved batches'}{filtered ? ' match this selection' : ''}.</p>
+            {(filters.start_date || filters.end_date) && <p className="muted">Date filters exclude undated transactions.</p>}
+            {report.legacy_batch_count > 0 && <p className="muted">
+              {filtered ? 'Older batch summaries are excluded when filters are active.' : 'Older batches contribute the totals they recorded. Merchant, channel, and hourly analytics use batches with detailed data.'}
+              {' '}Re-upload the original CSVs to add missing totals and filter details without double-counting.
+            </p>}
+          </div>
+          <section className="panel activity-chart">
+            <h2>Most common suspected patterns</h2>
+            <p className="muted">Flagged transactions by pattern</p>
+            <PatternChart patterns={report.patterns} />
+          </section>
+          <section className="panel activity-breakdown">
+            <h2>Pattern breakdown</h2>
+            <p className="muted">Flagged value by suspected pattern</p>
+            {report.patterns.length ? <ActivityTable rows={report.patterns} label="Suspected pattern breakdown" rowKey={(row) => row.pattern} highlight
+              columns={[[ 'Suspected pattern', (row) => patternLabel(row.pattern)], flaggedColumn,
+                ['Share of flags', (row) => rate(row.count, report.flagged_count)], exposureColumn]} /> : (
+              <p className="muted">No patterns to display.</p>
+            )}
+          </section>
+          <section className="panel activity-merchants">
+            <h2>Merchant category breakdown</h2>
+            {report.merchants.length ? <ActivityTable rows={report.merchants} label="Merchant category breakdown"
+              rowKey={(row) => row.merchant} columns={[[ 'Merchant category', (row) => merchantLabel(row.merchant)], ...groupColumns]} />
+              : <p className="muted">No merchant data for this selection.</p>}
+          </section>
+          <section className="panel activity-channels">
+            <h2>Online versus in-store</h2>
+            <ActivityTable rows={report.channels} label="Transaction channel breakdown"
+              rowKey={(row) => row.channel} columns={[[ 'Channel', (row) => row.channel], ...groupColumns]} />
+            {report.channels.some((row) => row.channel === 'Unspecified') && <p className="muted">Unspecified categories lack an online or in-store designation.</p>}
+          </section>
+          <section className="panel activity-wide">
+            <h2>Flagged transaction rate by hour</h2>
+            <p className="muted">Percent of transactions flagged within each hour, on a 0–100% scale.</p>
+            <HourChart hours={report.hours} />
+          </section>
+          <section className="panel activity-trends">
+            <span className="trend-icon" aria-hidden="true">↗</span>
+            <div>
+              <h2>Monthly trends</h2>
+              {report.monthly_totals.length ? (
+                <>
+                  <ActivityTable rows={report.monthly_totals} label="Monthly trends" rowKey={(row) => row.month}
+                    columns={[[ 'Month', (row) => row.month], ...groupColumns]} />
+                  <details className="monthly-patterns">
+                    <summary>Monthly breakdown by suspected pattern</summary>
+                    <ActivityTable rows={report.monthly} label="Monthly trends by suspected pattern" rowKey={(row) => `${row.month}-${row.pattern}`}
+                      columns={[[ 'Month', (row) => row.month], ['Suspected pattern', (row) => patternLabel(row.pattern)], flaggedColumn, exposureColumn]} />
+                  </details>
+                </>
+              ) : (
+                <p className="muted">Monthly trends appear when saved transactions have transaction dates.</p>
+              )}
+              {report.undated_count > 0 && (
+                <p className="muted">Undated transactions: {report.undated_count.toLocaleString()} ({report.undated_flagged_count.toLocaleString()} flagged).</p>
+              )}
+            </div>
+          </section>
+          <section className="panel activity-wide">
+            <h2>Key insights</h2>
+            <ActivityInsights report={report} />
+          </section>
+        </div>
       )}
     </section>
   );
@@ -489,8 +700,15 @@ function Assessment({ result, busy }) {
   );
 }
 
+const reviewModes = [
+  ['single', 'Single', 'transaction', 'M3 10h18M7 15h3M6 6h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3Z'],
+  ['batch', 'Batch', 'CSV', 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h6'],
+  ['activity', 'Fraud', 'activity', 'M12 3l8 3v6c0 4.5-3.2 7.8-8 9-4.8-1.2-8-4.5-8-9V6zM12 8v5M12 16v.01'],
+];
+
 function App() {
-  const [mode, setMode] = useState('single');
+  const [mode, setMode] = useState('activity');
+  const [, title, subtitle] = reviewModes.find(([key]) => key === mode);
   const [transaction, setTransaction] = useState(emptyTransaction);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
@@ -541,25 +759,30 @@ function App() {
   }
 
   return (
-    <>
+    <div className="monitor-shell">
       <header className="topbar">
         <div className="topbar-inner">
-          <span className="brand"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>Transaction Review</span>
+          <span className="brand"><span className="brand-mark" aria-hidden="true" />Fraud Monitor</span>
           <span className="environment"><span aria-hidden="true" />Local workspace</span>
         </div>
       </header>
+      <div className="monitor-layout">
+        <nav className="review-mode" aria-label="Review mode">
+          {reviewModes.map(([key, first, second, icon]) => (
+            <button type="button" key={key} aria-label={`${first} ${second}`} aria-pressed={mode === key}
+              onClick={() => setMode(key)}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d={icon} /></svg>
+              <span aria-hidden="true">{first} {second}</span>
+            </button>
+          ))}
+        </nav>
       <main className="workspace">
         <header className="page-heading">
-          <h1>{mode === 'activity' ? 'Fraud activity' : mode === 'batch' ? 'Analyze transactions' : 'Analyze a transaction'}</h1>
+          <h1>{title} <span>{subtitle}</span></h1>
           <p>{mode === 'activity' ? 'Review flagged transaction patterns and value across saved CSV batches.'
             : mode === 'batch' ? 'Upload a CSV to score multiple card transactions at once.'
             : 'Score a card transaction and see which factors influenced the model’s prediction.'}</p>
         </header>
-        <div className="review-mode" role="group" aria-label="Review mode">
-          <button className="example-button" type="button" aria-pressed={mode === 'single'} onClick={() => setMode('single')}>Single transaction</button>
-          <button className="example-button" type="button" aria-pressed={mode === 'batch'} onClick={() => setMode('batch')}>Batch CSV</button>
-          <button className="example-button" type="button" aria-pressed={mode === 'activity'} onClick={() => setMode('activity')}>Fraud activity</button>
-        </div>
         <BatchUpload hidden={mode !== 'batch'} />
         {mode === 'activity' && <FraudActivity />}
         <div className="workspace-grid" hidden={mode !== 'single'}>
@@ -601,7 +824,8 @@ function App() {
           <Assessment result={result} busy={busy} />
         </div>
       </main>
-    </>
+      </div>
+    </div>
   );
 }
 

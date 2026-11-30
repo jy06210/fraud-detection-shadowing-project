@@ -71,3 +71,5 @@ Add an optional `transaction_date` column in `YYYY-MM-DD` format to include tran
 Successful CSV batches automatically save aggregate summaries in `report-history/`. Set `FRAUD_REPORT_DIR` before starting the API to use a different directory. Equivalent uploads with the same scored rows and dates count once. When combining distinct uploads, keep their underlying transactions distinct to avoid double counting.
 
 `GET /reports/fraud-activity` returns the saved breakdown and monthly trends. `POST /predict/batch` returns history status in `X-Report-History` (`saved`, `skipped`, or `failed`). A failed save leaves predictions available.
+
+Fraud activity filters apply to transaction dates (inclusive) and merchant categories. Rates use all scored transactions within each group. Categories ending in `_net` and `_pos` are shown as online and in-store, respectively. Older report files retain the totals they recorded. Reanalyzing an equivalent original CSV upgrades those summaries in place with the data needed for the new breakdowns and filters.
